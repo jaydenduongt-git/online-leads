@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+.env
+.env.*
+!.env.example
+*.json
+!.agents/agents/roles.json
+logs/
+*.log
+*.lock
+*.csv
+*.xlsx
+.ruff_cache/

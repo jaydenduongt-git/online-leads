@@ -1,0 +1,102 @@
+"""Unit tests for PMK Online Leads ETL and reporting."""
+
+from __future__ import annotations
+
+from datetime import datetime
+import logging
+from pathlib import Path
+import tempfile
+import unittest
+
+import pandas as pd
+import psycopg2
+
+from src.export_report import build_report_query, write_styled_excel
+from src.ingest_leads import (
+    clean_leads_dataframe,
+    resolve_snapshot_windows,
+    sanitize_df_for_postgres,
+)
+
+
+class OnlineLeadsTests(unittest.TestCase):
+    def test_resolve_snapshot_windows_january_wrap(self) -> None:
+        now_ts = datetime(2026, 1, 15, 10, 30, 0)
+        both = resolve_snapshot_windows("both", now_ts)
+        self.assertEqual(len(both), 2)
+        self.assertEqual(both[0][0], "previous")
+        self.assertEqual(both[0][1], datetime(2025, 12, 1, 0, 0, 0))
+        self.assertEqual(both[0][2], datetime(2025, 12, 31, 23, 59, 59))
+        self.assertEqual(both[1][0], "current")
+        self.assertEqual(both[1][1], datetime(2026, 1, 1, 0, 0, 0))
+        self.assertEqual(both[1][2], datetime(2026, 1, 31, 23, 59, 59))
+
+    def test_clean_leads_dataframe_drops_junk_and_normalizes(self) -> None:
+        raw = pd.DataFrame(
+            {
+                "Mã KH/Ra Đơn": ["KH001", None],
+                "Tên\nLead": ["Alice\r\nTest", None],
+                "Cột 1": ["junk", None],
+                "Unnamed: 3": ["junk2", None],
+                "NV Tư Vấn Online": ["staff", None],
+            }
+        )
+        cleaned = clean_leads_dataframe(raw)
+        self.assertEqual(list(cleaned.columns), ["mã_kh_ra_đơn", "tên_lead"])
+        self.assertEqual(len(cleaned), 1)
+        self.assertEqual(cleaned.iloc[0]["tên_lead"], "Alice Test")
+
+    def test_clean_leads_dataframe_rejects_duplicates(self) -> None:
+        raw = pd.DataFrame({"Mã KH": ["KH1"], "mã_kh": ["KH2"]})
+        with self.assertRaises(ValueError):
+            clean_leads_dataframe(raw)
+
+    def test_sanitize_df_for_postgres_coerces_non_numeric(self) -> None:
+        df = pd.DataFrame({"số_điện_thoại": ["0901234567", "N/A - call back"], "tên_lead": ["A", "B"]})
+        logger = logging.getLogger("test_sanitize")
+        out = sanitize_df_for_postgres(df, {"số_điện_thoại": "double precision", "tên_lead": "text"}, logger)
+        self.assertTrue(pd.notna(out.loc[0, "số_điện_thoại"]))
+        self.assertTrue(pd.isna(out.loc[1, "số_điện_thoại"]))
+        self.assertEqual(out.loc[1, "tên_lead"], "B")
+
+    def test_build_report_query_fixes_applied(self) -> None:
+        composed = build_report_query("preProd", "staging")
+        with psycopg2.connect.__self__ if hasattr(psycopg2.connect, "__self__") else _DummyCtx():
+            pass
+        sql_text = "".join(str(part) for part in composed)
+        self.assertIn('<= m."purchaseMonthEndDate"', sql_text)
+        self.assertNotIn('< m."purchaseMonthEndDate"', sql_text)
+        self.assertIn("FULL OUTER JOIN returns_by_month", sql_text)
+        self.assertIn("latest_leads_snapshot", sql_text)
+        self.assertIn("preProd", sql_text)
+        self.assertIn("staging", sql_text)
+
+    def test_write_styled_excel_creates_workbook(self) -> None:
+        df = pd.DataFrame(
+            {
+                "Mã KH": ["KH001"],
+                "Tên KH": ["Khách Test"],
+                "Tháng": ["2026-11"],
+                "Ngày Tạo Mã": ["01/11/2026"],
+                "Ngày giao dịch cuối": ["30/11/2026"],
+                "Tổng Doanh Số": [1500000],
+                "Tổng Số Đơn Hàng": [3],
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = Path(tmpdir) / "report.xlsx"
+            write_styled_excel(df, out_path, title="Test Report")
+            self.assertTrue(out_path.exists())
+            self.assertGreater(out_path.stat().st_size, 0)
+
+
+class _DummyCtx:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+if __name__ == "__main__":
+    unittest.main()

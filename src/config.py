@@ -1,0 +1,101 @@
+"""Configuration, logging, and database/Google Drive helpers for online-leads."""
+
+from __future__ import annotations
+
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+import os
+from pathlib import Path
+import socket
+from urllib.parse import quote_plus
+
+from dotenv import find_dotenv, load_dotenv
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_SHEET_ID = "1RD8cl2KD2qqmz-PgUS2WChfftUWrZBkzK6FvthAMZys"
+DEFAULT_SHEET_TAB = "THEO_DOI_KH"
+
+_IPV4_PATCHED = False
+
+
+def force_ipv4_sockets(timeout_seconds: int = 120) -> None:
+    """Force AF_INET resolution to avoid macOS IPv6 auth hangs with Google APIs."""
+    global _IPV4_PATCHED
+    socket.setdefaulttimeout(timeout_seconds)
+    if _IPV4_PATCHED:
+        return
+    orig_getaddrinfo = socket.getaddrinfo
+
+    def _ipv4_only(*args, **kwargs):
+        return [res for res in orig_getaddrinfo(*args, **kwargs) if res[0] == socket.AF_INET]
+
+    socket.getaddrinfo = _ipv4_only
+    _IPV4_PATCHED = True
+
+
+def load_env(env_file: Path | None = None) -> None:
+    """Load environment variables from .env in repo root or nearest parent."""
+    target = env_file or (REPO_ROOT / ".env")
+    if target.exists():
+        load_dotenv(dotenv_path=target, override=True)
+        return
+    found = find_dotenv(filename=".env", usecwd=True)
+    if found:
+        load_dotenv(found, override=True)
+
+
+def get_db_config() -> dict[str, str | int]:
+    """Build PostgreSQL connection parameters from DB_CONFIG_JSON or DB_* env vars."""
+    raw_json = os.getenv("DB_CONFIG_JSON")
+    if raw_json:
+        cfg = json.loads(raw_json)
+        return {
+            "host": str(cfg["host"]),
+            "database": str(cfg["database"]),
+            "user": str(cfg["user"]),
+            "password": str(cfg["password"]),
+            "port": int(cfg.get("port", 5432)),
+        }
+
+    password = os.getenv("DB_PASSWORD")
+    if not password:
+        raise RuntimeError("DB_PASSWORD (or DB_CONFIG_JSON) must be set in .env or environment")
+
+    return {
+        "host": os.getenv("DB_HOST", "127.0.0.1"),
+        "database": os.getenv("DB_NAME", "operations-kiot"),
+        "user": os.getenv("DB_USER", "postgres"),
+        "password": password,
+        "port": int(os.getenv("DB_PORT", "5432")),
+    }
+
+
+def build_sqlalchemy_url(db_cfg: dict[str, str | int]) -> str:
+    """Build an escaped SQLAlchemy PostgreSQL URL."""
+    safe_pw = quote_plus(str(db_cfg["password"]))
+    return f"postgresql+psycopg2://{db_cfg['user']}:{safe_pw}@{db_cfg['host']}:{db_cfg['port']}/{db_cfg['database']}"
+
+
+def setup_logger(name: str, log_dir: Path, filename: str) -> logging.Logger:
+    """Configure console + rotating file logger without duplicate handlers."""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    logger = logging.getLogger(name)
+    logger.setLevel(logging.INFO)
+    if logger.handlers:
+        return logger
+
+    formatter = logging.Formatter("[%(asctime)s] [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    stream_h = logging.StreamHandler()
+    stream_h.setFormatter(formatter)
+    logger.addHandler(stream_h)
+
+    file_h = RotatingFileHandler(
+        filename=log_dir / filename,
+        maxBytes=5 * 1024 * 1024,
+        backupCount=3,
+        encoding="utf-8",
+    )
+    file_h.setFormatter(formatter)
+    logger.addHandler(file_h)
+    return logger
