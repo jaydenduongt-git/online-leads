@@ -101,6 +101,12 @@ class OnlineLeadsTests(unittest.TestCase):
             self.assertIn("=SUBTOTAL(9,", str(ws_mon["F5"].value))
             self.assertEqual(ws_mon.row_dimensions[6].outlineLevel, 1)
 
+            self.assertEqual(wb["Raw Detail"].sheet_state, "visible")
+            self.assertEqual(wb["Raw Detail"]["C5"].value, "2026-12")
+            self.assertEqual(wb["Raw Detail"]["C7"].value, "2026-11")
+            for hidden_name in ("Summary by Customer", "Monthly Detail", "Dashboard"):
+                self.assertEqual(wb[hidden_name].sheet_state, "hidden")
+
 
 class _DummyCtx:
     def __enter__(self):

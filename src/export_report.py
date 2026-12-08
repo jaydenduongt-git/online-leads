@@ -311,7 +311,12 @@ def _write_raw_detail_sheet(wb: Workbook, detail_df: pd.DataFrame, period_label:
     headers = list(detail_df.columns)
     _style_header_row(ws, header_row, headers)
 
-    rows = list(detail_df.itertuples(index=False, name=None))
+    sorted_df = detail_df
+    if not detail_df.empty and "Tháng" in detail_df.columns:
+        sort_cols = ["Tháng", "Tổng Doanh Số"] if "Tổng Doanh Số" in detail_df.columns else ["Tháng"]
+        sorted_df = detail_df.sort_values(sort_cols, ascending=[False] * len(sort_cols), kind="mergesort")
+
+    rows = list(sorted_df.itertuples(index=False, name=None))
     first_data = header_row + 1
     for offset, row_vals in enumerate(rows):
         r_idx = first_data + offset
@@ -411,6 +416,10 @@ def write_styled_excel(df: pd.DataFrame, out_path: Path, title: str = "All Month
     _write_monthly_rollup_sheet(wb, df, period_label=title)
     _write_raw_detail_sheet(wb, df, period_label=title)
     _write_dashboard_sheet(wb, summary_df, summary_total_row=summary_total_row, period_label=title)
+    for name in ("Summary by Customer", "Monthly Detail", "Dashboard"):
+        wb[name].sheet_state = "hidden"
+    wb["Raw Detail"].sheet_state = "visible"
+    wb.active = wb["Raw Detail"]
     wb.save(out_path)
     return out_path
 
