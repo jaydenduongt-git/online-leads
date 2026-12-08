@@ -4,13 +4,17 @@ from __future__ import annotations
 
 from datetime import datetime
 import logging
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from openpyxl import load_workbook
 import pandas as pd
+import psycopg2
 
+from src.config import connect_report_db_with_fallback
 from src.export_report import build_report_query, build_summary_df, write_styled_excel
 from src.ingest_leads import (
     clean_leads_dataframe,
@@ -63,9 +67,37 @@ class OnlineLeadsTests(unittest.TestCase):
         query_obj = build_report_query()
         sql_text = query_obj.string
         self.assertIn('FROM "preProd"."mvSalesReturnsDetail" m', sql_text)
-        self.assertIn('FROM staging."customerLeadsImport"', sql_text)
+        self.assertIn('FROM "preProd"."customerLeadsImport"', sql_text)
+        self.assertIn('FROM "preProd".dim_date', sql_text)
         self.assertIn("WHERE trạng_thái_hiện_tại LIKE '07%'", sql_text)
         self.assertIn("CROSS JOIN report_period rp", sql_text)
+
+    def test_connect_report_db_with_fallback_uses_local_when_cloud_down(self) -> None:
+        fake_conn = object()
+        env = {
+            "CLOUD_PREPROD_HOST": "127.0.0.1",
+            "CLOUD_PREPROD_PORT": "5434",
+            "CLOUD_PREPROD_NAME": "operations-kiot",
+            "CLOUD_PREPROD_USER": "pmk_etl_preprod",
+            "CLOUD_PREPROD_PASSWORD": "pw1",
+            "LOCAL_PREPROD_HOST": "127.0.0.1",
+            "LOCAL_PREPROD_PORT": "5433",
+            "LOCAL_PREPROD_NAME": "operations-kiot",
+            "LOCAL_PREPROD_USER": "postgres",
+            "LOCAL_PREPROD_PASSWORD": "pw2",
+        }
+
+        def _fake_connect(**kwargs):
+            if int(kwargs["port"]) == 5434:
+                raise psycopg2.OperationalError("cloud proxy down")
+            return fake_conn
+
+        with patch.dict(os.environ, env, clear=False), patch("src.config.psycopg2.connect", side_effect=_fake_connect):
+            conn, ctx = connect_report_db_with_fallback(logging.getLogger("test_fallback"))
+        self.assertIs(conn, fake_conn)
+        self.assertTrue(ctx.is_fallback)
+        self.assertEqual(ctx.port, 5433)
+        self.assertIn("FALLBACK", ctx.env_label)
 
     def test_write_styled_excel_creates_canonical_pmk_workbook(self) -> None:
         df = pd.DataFrame(
@@ -84,7 +116,13 @@ class OnlineLeadsTests(unittest.TestCase):
         self.assertEqual(float(summary["Tổng Doanh Số"].sum()), 4000000.0)
         with tempfile.TemporaryDirectory() as tmpdir:
             out_path = Path(tmpdir) / "report.xlsx"
-            write_styled_excel(df, out_path, title="All Months")
+            write_styled_excel(
+                df,
+                out_path,
+                title="All Months",
+                env_line='Env: Cloud preProd | Sources: "preProd"."mvSalesReturnsDetail"',
+                sync_line="Latest Sync — Sales: 2026-12-08 | Leads: 2026-12-08 14:30",
+            )
             self.assertTrue(out_path.exists())
             wb = load_workbook(out_path)
             self.assertEqual(
@@ -93,19 +131,22 @@ class OnlineLeadsTests(unittest.TestCase):
             )
             ws_sum = wb["Summary by Customer"]
             self.assertFalse(ws_sum.views.sheetView[0].showGridLines)
-            self.assertEqual(ws_sum["A7"].value, "TOTAL")
-            self.assertIn("=SUM(", str(ws_sum["F7"].value))
+            self.assertEqual(ws_sum["A8"].value, "TOTAL")
+            self.assertIn("=SUM(", str(ws_sum["F8"].value))
             self.assertGreaterEqual(len(ws_sum._images), 1)
 
             ws_mon = wb["Monthly Detail"]
-            self.assertIn("=SUBTOTAL(9,", str(ws_mon["F5"].value))
-            self.assertEqual(ws_mon.row_dimensions[6].outlineLevel, 1)
+            self.assertIn("=SUBTOTAL(9,", str(ws_mon["F6"].value))
+            self.assertEqual(ws_mon.row_dimensions[7].outlineLevel, 1)
 
-            self.assertEqual(wb["Raw Detail"].sheet_state, "visible")
-            self.assertEqual(wb["Raw Detail"]["C5"].value, "2026-12")
-            self.assertEqual(wb["Raw Detail"]["C7"].value, "2026-11")
-            self.assertGreater(wb["Raw Detail"].column_dimensions["B"].width, 40)
-            self.assertGreater(wb["Raw Detail"].row_dimensions[5].height, 24.0)
+            ws_raw = wb["Raw Detail"]
+            self.assertEqual(ws_raw.sheet_state, "visible")
+            self.assertIn("Cloud preProd", str(ws_raw["B2"].value))
+            self.assertIn("Latest Sync", str(ws_raw["B3"].value))
+            self.assertEqual(ws_raw["C6"].value, "2026-12")
+            self.assertEqual(ws_raw["C8"].value, "2026-11")
+            self.assertGreater(ws_raw.column_dimensions["B"].width, 40)
+            self.assertGreater(ws_raw.row_dimensions[6].height, 24.0)
             for hidden_name in ("Summary by Customer", "Monthly Detail", "Dashboard"):
                 self.assertEqual(wb[hidden_name].sheet_state, "hidden")
 

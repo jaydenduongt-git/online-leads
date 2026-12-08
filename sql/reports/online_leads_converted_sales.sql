@@ -122,7 +122,7 @@ returns_by_month AS (
 
 report_period AS (
     SELECT MIN(month_start_date) AS "monthStart", MIN(month_end_date) AS "monthEnd"
-    FROM staging.dim_date
+    FROM "preProd".dim_date
 ),
 
 customer_summary AS (
@@ -172,7 +172,7 @@ CROSS JOIN report_period rp
 WHERE cs."customerCode" IN (
 
     SELECT DISTINCT TRIM("mã_kh_ra_đơn") ---
-    FROM staging."customerLeadsImport"
+    FROM "preProd"."customerLeadsImport"
     WHERE trạng_thái_hiện_tại LIKE '07%' --and TRIM("mã_kh_ra_đơn") = 'KH129586' 
 )
 ORDER BY cs."Tổng Doanh Số" DESC;

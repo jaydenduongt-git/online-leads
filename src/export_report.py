@@ -17,7 +17,13 @@ import pandas as pd
 import psycopg2
 from psycopg2 import sql
 
-from src.config import REPO_ROOT, get_db_config, load_env, setup_logger
+from src.config import (
+    REPO_ROOT,
+    ReportDbContext,
+    connect_report_db_with_fallback,
+    load_env,
+    setup_logger,
+)
 
 SQL_REPORT_PATH = REPO_ROOT / "sql" / "reports" / "online_leads_converted_sales.sql"
 LOGO_PATH = REPO_ROOT / "assets" / "pmk_logo.png"
@@ -73,22 +79,26 @@ def _attach_logo(ws, *, size_px: int = 76) -> None:
     ws.add_image(img, "A1")
 
 
-def _add_masthead(ws, title: str, subtitle: str) -> int:
-    """Add canonical PMK_THEME masthead (32pt/22pt/10pt spacer + 76x76 logo) and return header row."""
+def _add_masthead(ws, title: str, env_line: str, sync_line: str) -> int:
+    """Add canonical PMK_THEME masthead with environment & sync provenance; return header row."""
     ws.views.sheetView[0].showGridLines = False
-    ws.row_dimensions[1].height = 32
-    ws.row_dimensions[2].height = 22
-    ws.row_dimensions[3].height = 10
+    ws.row_dimensions[1].height = 30
+    ws.row_dimensions[2].height = 18
+    ws.row_dimensions[3].height = 18
+    ws.row_dimensions[4].height = 10
     ws.column_dimensions["A"].width = max(ws.column_dimensions["A"].width or 0, 14)
 
     _attach_logo(ws, size_px=76)
     ws["B1"] = title
     ws["B1"].font = TITLE_FONT
     ws["B1"].alignment = Alignment(horizontal="left", vertical="bottom")
-    ws["B2"] = subtitle
+    ws["B2"] = env_line
     ws["B2"].font = SUBTITLE_FONT
-    ws["B2"].alignment = Alignment(horizontal="left", vertical="top")
-    return 4
+    ws["B2"].alignment = Alignment(horizontal="left", vertical="center")
+    ws["B3"] = sync_line
+    ws["B3"].font = SUBTITLE_FONT
+    ws["B3"].alignment = Alignment(horizontal="left", vertical="top")
+    return 5
 
 
 def _style_header_row(ws, row_idx: int, headers: list[str]) -> None:
@@ -191,13 +201,20 @@ def build_summary_df(detail_df: pd.DataFrame) -> pd.DataFrame:
     return grouped
 
 
-def _write_summary_sheet(wb: Workbook, summary_df: pd.DataFrame, period_label: str) -> int:
+def _write_summary_sheet(
+    wb: Workbook,
+    summary_df: pd.DataFrame,
+    period_label: str,
+    env_line: str,
+    sync_line: str,
+) -> int:
     ws = wb.active
     ws.title = "Summary by Customer"
     header_row = _add_masthead(
         ws,
         f"PHÚ MINH KHANG — ONLINE LEADS SALES SUMMARY ({period_label})",
-        f"Converted Leads (Status 07%) | {len(summary_df)} unique customers",
+        env_line,
+        sync_line,
     )
     headers = list(summary_df.columns)
     _style_header_row(ws, header_row, headers)
@@ -248,12 +265,19 @@ def _write_summary_sheet(wb: Workbook, summary_df: pd.DataFrame, period_label: s
     return total_row
 
 
-def _write_monthly_rollup_sheet(wb: Workbook, detail_df: pd.DataFrame, period_label: str) -> None:
+def _write_monthly_rollup_sheet(
+    wb: Workbook,
+    detail_df: pd.DataFrame,
+    period_label: str,
+    env_line: str,
+    sync_line: str,
+) -> None:
     ws = wb.create_sheet("Monthly Detail")
     header_row = _add_masthead(
         ws,
         f"PHÚ MINH KHANG — ONLINE LEADS MONTHLY ROLLUP ({period_label})",
-        "Grouped by Customer ID (Mã KH) with collapsible monthly rows (=SUBTOTAL)",
+        env_line,
+        sync_line,
     )
     headers = ["Mã KH", "Tên KH", "Tháng", "Ngày Tạo Mã", "Ngày giao dịch cuối", "Tổng Doanh Số", "Tổng Số Đơn Hàng"]
     _style_header_row(ws, header_row, headers)
@@ -343,12 +367,19 @@ def _write_monthly_rollup_sheet(wb: Workbook, detail_df: pd.DataFrame, period_la
     ws.freeze_panes = f"A{header_row + 1}"
 
 
-def _write_raw_detail_sheet(wb: Workbook, detail_df: pd.DataFrame, period_label: str) -> None:
+def _write_raw_detail_sheet(
+    wb: Workbook,
+    detail_df: pd.DataFrame,
+    period_label: str,
+    env_line: str,
+    sync_line: str,
+) -> None:
     ws = wb.create_sheet("Raw Detail")
     header_row = _add_masthead(
         ws,
         f"PHÚ MINH KHANG — ONLINE LEADS RAW DETAIL ({period_label})",
-        f"Flat filterable SQL output | {len(detail_df)} rows",
+        env_line,
+        sync_line,
     )
     headers = list(detail_df.columns)
     _style_header_row(ws, header_row, headers)
@@ -439,8 +470,8 @@ def _write_dashboard_sheet(wb: Workbook, summary_df: pd.DataFrame, summary_total
         chart.title = "Top 10 Converted Leads by Revenue"
         chart.y_axis.title = "Revenue (VND)"
         chart.legend = None
-        data_ref = Reference(wb["Summary by Customer"], min_col=6, min_row=4, max_row=4 + top_n)
-        cats_ref = Reference(wb["Summary by Customer"], min_col=1, min_row=5, max_row=4 + top_n)
+        data_ref = Reference(wb["Summary by Customer"], min_col=6, min_row=5, max_row=5 + top_n)
+        cats_ref = Reference(wb["Summary by Customer"], min_col=1, min_row=6, max_row=5 + top_n)
         chart.add_data(data_ref, titles_from_data=True)
         chart.set_categories(cats_ref)
         chart.width = 22
@@ -448,14 +479,66 @@ def _write_dashboard_sheet(wb: Workbook, summary_df: pd.DataFrame, summary_total
         ws.add_chart(chart, "B7")
 
 
-def write_styled_excel(df: pd.DataFrame, out_path: Path, title: str = "All Months") -> Path:
+def _fetch_report_provenance(cur, db_ctx: ReportDbContext) -> tuple[str, str]:
+    """Query live source sync timestamps from the active preProd database."""
+    schema_id = sql.Identifier(db_ctx.schema)
+    sales_max = "N/A"
+    leads_max = "N/A"
+    master_max = "N/A"
+
+    try:
+        cur.execute(sql.SQL('SELECT MAX("purchaseDate")::date FROM {}."mvSalesReturnsDetail";').format(schema_id))
+        val = cur.fetchone()[0]
+        if val is not None:
+            sales_max = str(val)
+    except psycopg2.Error:
+        cur.connection.rollback()
+
+    try:
+        cur.execute(sql.SQL('SELECT MAX("updateddate") FROM {}."customerLeadsImport";').format(schema_id))
+        val = cur.fetchone()[0]
+        if val is not None:
+            leads_max = val.strftime("%Y-%m-%d %H:%M")
+    except psycopg2.Error:
+        cur.connection.rollback()
+
+    try:
+        cur.execute(
+            sql.SQL('SELECT MAX("endExtractTime") FROM {}."masterRun" WHERE status = %s;').format(schema_id),
+            ("SUCCESS",),
+        )
+        val = cur.fetchone()[0]
+        if val is not None:
+            master_max = val.strftime("%Y-%m-%d %H:%M")
+    except psycopg2.Error:
+        cur.connection.rollback()
+
+    env_line = (
+        f"Env: {db_ctx.env_label} ({db_ctx.host}:{db_ctx.port}/{db_ctx.database}, schema={db_ctx.schema}) | "
+        f'Sources: "{db_ctx.schema}"."mvSalesReturnsDetail", "{db_ctx.schema}"."customerLeadsImport", "{db_ctx.schema}".dim_date'
+    )
+    sync_line = (
+        f"Latest Sync — Sales: {sales_max} | Leads: {leads_max} | MasterRun: {master_max} | "
+        f"Exported: {datetime.now().strftime('%Y-%m-%d %H:%M')}"
+    )
+    return env_line, sync_line
+
+
+def write_styled_excel(
+    df: pd.DataFrame,
+    out_path: Path,
+    title: str = "All Months",
+    *,
+    env_line: str = 'Env: Local preProd | Sources: "preProd"."mvSalesReturnsDetail", "preProd"."customerLeadsImport", "preProd".dim_date',
+    sync_line: str = "Latest Sync — Sales: N/A | Leads: N/A | MasterRun: N/A",
+) -> Path:
     """Write a canonical 4-tab PMK_THEME workbook (Summary, Monthly Detail, Raw Detail, Dashboard)."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     wb = Workbook()
     summary_df = build_summary_df(df)
-    summary_total_row = _write_summary_sheet(wb, summary_df, period_label=title)
-    _write_monthly_rollup_sheet(wb, df, period_label=title)
-    _write_raw_detail_sheet(wb, df, period_label=title)
+    summary_total_row = _write_summary_sheet(wb, summary_df, period_label=title, env_line=env_line, sync_line=sync_line)
+    _write_monthly_rollup_sheet(wb, df, period_label=title, env_line=env_line, sync_line=sync_line)
+    _write_raw_detail_sheet(wb, df, period_label=title, env_line=env_line, sync_line=sync_line)
     _write_dashboard_sheet(wb, summary_df, summary_total_row=summary_total_row, period_label=title)
     for name in ("Summary by Customer", "Monthly Detail", "Dashboard"):
         wb[name].sheet_state = "hidden"
@@ -473,20 +556,24 @@ def run_report(
     out_path: Path,
     log_dir: Path,
 ) -> Path:
-    """Fetch converted online-lead sales from PostgreSQL and export to Excel."""
+    """Fetch converted online-lead sales from Cloud preProd (fallback Local preProd) and export to Excel."""
     logger = setup_logger("online_leads_report", log_dir, "online_leads_report.log")
-    db_cfg = get_db_config()
     query = build_report_query(mv_schema=mv_schema, leads_schema=leads_schema)
 
-    with psycopg2.connect(**db_cfg) as conn, conn.cursor() as cur:
-        cur.execute(query)
-        rows = cur.fetchall()
-        columns = [desc[0] for desc in cur.description]
+    conn, db_ctx = connect_report_db_with_fallback(logger)
+    try:
+        with conn, conn.cursor() as cur:
+            env_line, sync_line = _fetch_report_provenance(cur, db_ctx)
+            cur.execute(query)
+            rows = cur.fetchall()
+            columns = [desc[0] for desc in cur.description]
+    finally:
+        conn.close()
 
     df = pd.DataFrame(rows, columns=columns)
     period_label = year_month or "All Months"
-    write_styled_excel(df, out_path, title=period_label)
-    logger.info("Exported %d rows to %s (PMK_THEME 4-tab workbook)", len(df), out_path)
+    write_styled_excel(df, out_path, title=period_label, env_line=env_line, sync_line=sync_line)
+    logger.info("Exported %d rows to %s (%s)", len(df), out_path, db_ctx.env_label)
     return out_path
 
 

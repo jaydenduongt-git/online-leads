@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -11,12 +12,26 @@ import socket
 from urllib.parse import quote_plus
 
 from dotenv import find_dotenv, load_dotenv
+import psycopg2
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SHEET_ID = "1RD8cl2KD2qqmz-PgUS2WChfftUWrZBkzK6FvthAMZys"
 DEFAULT_SHEET_TAB = "THEO_DOI_KH"
 
 _IPV4_PATCHED = False
+
+
+@dataclass(frozen=True)
+class ReportDbContext:
+    """Resolved PostgreSQL target metadata for report provenance."""
+
+    env_label: str
+    host: str
+    port: int
+    database: str
+    user: str
+    schema: str
+    is_fallback: bool
 
 
 def force_ipv4_sockets(timeout_seconds: int = 120) -> None:
@@ -69,6 +84,64 @@ def get_db_config() -> dict[str, str | int]:
         "password": password,
         "port": int(os.getenv("DB_PORT", "5432")),
     }
+
+
+def _prefixed_db_config(prefix: str, default_port: int, default_user: str) -> dict[str, str | int] | None:
+    password = os.getenv(f"{prefix}_PASSWORD")
+    if not password:
+        return None
+    return {
+        "host": os.getenv(f"{prefix}_HOST", "127.0.0.1"),
+        "port": int(os.getenv(f"{prefix}_PORT", str(default_port))),
+        "database": os.getenv(f"{prefix}_NAME", "operations-kiot"),
+        "user": os.getenv(f"{prefix}_USER", default_user),
+        "password": password,
+        "connect_timeout": 5,
+    }
+
+
+def connect_report_db_with_fallback(
+    logger: logging.Logger,
+) -> tuple[psycopg2.extensions.connection, ReportDbContext]:
+    """Connect to Cloud preProd first; fall back to Local preProd if unreachable."""
+    cloud_cfg = _prefixed_db_config("CLOUD_PREPROD", 5434, "pmk_etl_preprod")
+    cloud_schema = os.getenv("CLOUD_PREPROD_SCHEMA", "preProd")
+    if cloud_cfg is not None:
+        try:
+            conn = psycopg2.connect(**cloud_cfg)
+            ctx = ReportDbContext(
+                env_label="Cloud preProd",
+                host=str(cloud_cfg["host"]),
+                port=int(cloud_cfg["port"]),
+                database=str(cloud_cfg["database"]),
+                user=str(cloud_cfg["user"]),
+                schema=cloud_schema,
+                is_fallback=False,
+            )
+            logger.info("Connected to primary %s (%s:%s/%s)", ctx.env_label, ctx.host, ctx.port, ctx.database)
+            return conn, ctx
+        except psycopg2.OperationalError as exc:
+            logger.warning(
+                "Cloud preProd (%s:%s) unreachable (%s); falling back to Local preProd.",
+                cloud_cfg["host"],
+                cloud_cfg["port"],
+                str(exc).strip().splitlines()[0],
+            )
+
+    local_cfg = _prefixed_db_config("LOCAL_PREPROD", 5433, "postgres") or get_db_config()
+    local_schema = os.getenv("LOCAL_PREPROD_SCHEMA", os.getenv("REPORT_MV_SCHEMA", "preProd"))
+    conn = psycopg2.connect(**local_cfg)
+    ctx = ReportDbContext(
+        env_label="Local preProd [FALLBACK]" if cloud_cfg is not None else "Local preProd",
+        host=str(local_cfg["host"]),
+        port=int(local_cfg["port"]),
+        database=str(local_cfg["database"]),
+        user=str(local_cfg["user"]),
+        schema=local_schema,
+        is_fallback=cloud_cfg is not None,
+    )
+    logger.info("Connected to %s (%s:%s/%s)", ctx.env_label, ctx.host, ctx.port, ctx.database)
+    return conn, ctx
 
 
 def build_sqlalchemy_url(db_cfg: dict[str, str | int]) -> str:
