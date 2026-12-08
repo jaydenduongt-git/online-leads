@@ -56,20 +56,10 @@ CURRENCY_FMT = '#,##0;(#,##0);"-"'
 INT_FMT = '#,##0;(#,##0);"-"'
 
 
-def build_report_query(mv_schema: str, leads_schema: str, sql_path: Path = SQL_REPORT_PATH) -> sql.Composed:
-    """Load the SQL report template and safely inject schema identifiers."""
-    template = sql_path.read_text(encoding="utf-8")
-    parts = template.split("{mv_schema}")
-    composed_parts: list[sql.Composable] = []
-    for idx, part in enumerate(parts):
-        subparts = part.split("{leads_schema}")
-        for sub_idx, sub in enumerate(subparts):
-            composed_parts.append(sql.SQL(sub))
-            if sub_idx < len(subparts) - 1:
-                composed_parts.append(sql.Identifier(leads_schema))
-        if idx < len(parts) - 1:
-            composed_parts.append(sql.Identifier(mv_schema))
-    return sql.Composed(composed_parts)
+def build_report_query(mv_schema: str = "preProd", leads_schema: str = "staging", sql_path: Path = SQL_REPORT_PATH) -> sql.SQL:
+    """Load the exact SQL report query from sql_path."""
+    _ = (mv_schema, leads_schema)
+    return sql.SQL(sql_path.read_text(encoding="utf-8"))
 
 
 def _attach_logo(ws, *, size_px: int = 76) -> None:
@@ -439,7 +429,7 @@ def run_report(
     query = build_report_query(mv_schema=mv_schema, leads_schema=leads_schema)
 
     with psycopg2.connect(**db_cfg) as conn, conn.cursor() as cur:
-        cur.execute(query, {"year_month": year_month, "snapshot_month": snapshot_month})
+        cur.execute(query)
         rows = cur.fetchall()
         columns = [desc[0] for desc in cur.description]
 

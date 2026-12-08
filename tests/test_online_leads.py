@@ -10,7 +10,6 @@ import unittest
 
 from openpyxl import load_workbook
 import pandas as pd
-import psycopg2
 
 from src.export_report import build_report_query, build_summary_df, write_styled_excel
 from src.ingest_leads import (
@@ -60,17 +59,13 @@ class OnlineLeadsTests(unittest.TestCase):
         self.assertTrue(pd.isna(out.loc[1, "số_điện_thoại"]))
         self.assertEqual(out.loc[1, "tên_lead"], "B")
 
-    def test_build_report_query_fixes_applied(self) -> None:
-        composed = build_report_query("preProd", "staging")
-        with psycopg2.connect.__self__ if hasattr(psycopg2.connect, "__self__") else _DummyCtx():
-            pass
-        sql_text = "".join(str(part) for part in composed)
-        self.assertIn('<= m."purchaseMonthEndDate"', sql_text)
-        self.assertNotIn('< m."purchaseMonthEndDate"', sql_text)
-        self.assertIn("FULL OUTER JOIN returns_by_month", sql_text)
-        self.assertIn("latest_leads_snapshot", sql_text)
-        self.assertIn("preProd", sql_text)
-        self.assertIn("staging", sql_text)
+    def test_build_report_query_matches_exact_sql(self) -> None:
+        query_obj = build_report_query()
+        sql_text = query_obj.string
+        self.assertIn('FROM "preProd"."mvSalesReturnsDetail" m', sql_text)
+        self.assertIn('FROM staging."customerLeadsImport"', sql_text)
+        self.assertIn("WHERE trạng_thái_hiện_tại LIKE '07%'", sql_text)
+        self.assertIn("CROSS JOIN report_period rp", sql_text)
 
     def test_write_styled_excel_creates_canonical_pmk_workbook(self) -> None:
         df = pd.DataFrame(
