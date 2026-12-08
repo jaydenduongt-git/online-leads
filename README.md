@@ -21,3 +21,4 @@ make check
 - `make ingest` — Run the Google Sheet -> PostgreSQL snapshot load (`LEADS_MODE=both` by default)
 - `python3 -m src.ingest_leads --mode current` — Load current month snapshot only
 - `make report` — Export converted Online Leads sales to Excel (`--year-month YYYY-MM` optional)
+- `make run` — Run `ingest` followed by `report` in one command
