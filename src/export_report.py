@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime
+import math
 import os
 from pathlib import Path
 
@@ -100,11 +101,54 @@ def _style_header_row(ws, row_idx: int, headers: list[str]) -> None:
         cell.border = HEADER_BORDER
 
 
-def _autofit_columns(ws, start_col: int, headers: list[str], rows: list[tuple], *, min_w: int = 12, max_w: int = 38) -> None:
-    for idx, col_name in enumerate(headers, start=start_col):
-        sample_vals = [len(str(r[idx - start_col])) for r in rows[:200] if r[idx - start_col] is not None]
-        best = max([len(str(col_name))] + sample_vals) + 5
-        ws.column_dimensions[get_column_letter(idx)].width = min(max(best, min_w), max_w)
+def _display_len(val, num_format: str | None) -> int:
+    """Estimate rendered character width of a cell value."""
+    if val is None:
+        return 0
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if str(val).startswith("="):
+            return 14
+        if num_format and "#,##0" in num_format:
+            return len(f"{val:,.0f}")
+        return len(str(val))
+    text = str(val)
+    if text.startswith("="):
+        return 14
+    return max((len(line) for line in text.splitlines()), default=0)
+
+
+def _autofit_sheet(
+    ws,
+    *,
+    header_row: int,
+    min_w: int = 12,
+    max_w: int = 56,
+    min_row_h: float = 24.0,
+) -> None:
+    """Auto-resize all table columns and rows (excluding masthead) to fit content."""
+    col_widths: dict[int, int] = {}
+    for c_idx in range(1, ws.max_column + 1):
+        best = min_w
+        for r_idx in range(header_row, ws.max_row + 1):
+            cell = ws.cell(row=r_idx, column=c_idx)
+            best = max(best, _display_len(cell.value, cell.number_format) + 5)
+        width = min(max(best, min_w), max_w)
+        col_widths[c_idx] = width
+        ws.column_dimensions[get_column_letter(c_idx)].width = width
+    ws.column_dimensions["A"].width = max(col_widths.get(1, min_w), 14)
+
+    for r_idx in range(header_row, ws.max_row + 1):
+        max_lines = 1
+        for c_idx in range(1, ws.max_column + 1):
+            cell = ws.cell(row=r_idx, column=c_idx)
+            val = cell.value
+            if val is None or (isinstance(val, str) and val.startswith("=")):
+                continue
+            avail = max(col_widths[c_idx] - 3, 1)
+            lines = sum(max(1, math.ceil(len(line) / avail)) for line in (str(val).splitlines() or [""]))
+            max_lines = max(max_lines, lines)
+        base_h = 28.0 if r_idx == header_row else min_row_h
+        ws.row_dimensions[r_idx].height = max(base_h, max_lines * 16.0 + 8.0)
 
 
 def build_summary_df(detail_df: pd.DataFrame) -> pd.DataFrame:
@@ -174,7 +218,7 @@ def _write_summary_sheet(wb: Workbook, summary_df: pd.DataFrame, period_label: s
                 cell.number_format = CURRENCY_FMT if col_name == "Tổng Doanh Số" else INT_FMT
                 cell.alignment = Alignment(horizontal="right", vertical="center", indent=1)
             else:
-                cell.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+                cell.alignment = Alignment(horizontal="left", vertical="center", indent=1, wrap_text=True)
 
     last_data = first_data + len(rows) - 1
     total_row = last_data + 1 if rows else first_data
@@ -197,8 +241,7 @@ def _write_summary_sheet(wb: Workbook, summary_df: pd.DataFrame, period_label: s
             cell.number_format = CURRENCY_FMT if col_name == "Tổng Doanh Số" else INT_FMT
             cell.alignment = Alignment(horizontal="right", vertical="center", indent=1)
 
-    _autofit_columns(ws, 1, headers, rows)
-    ws.column_dimensions["A"].width = max(ws.column_dimensions["A"].width or 0, 14)
+    _autofit_sheet(ws, header_row=header_row)
     ws.freeze_panes = f"A{first_data}"
     if rows:
         ws.auto_filter.ref = f"A{header_row}:{get_column_letter(len(headers))}{last_data}"
@@ -296,8 +339,7 @@ def _write_monthly_rollup_sheet(wb: Workbook, detail_df: pd.DataFrame, period_la
             cell.alignment = Alignment(horizontal="right", vertical="center", indent=1)
 
     ws.sheet_properties.outlinePr.summaryBelow = False
-    _autofit_columns(ws, 1, headers, list(detail_df[headers].itertuples(index=False, name=None)) if not detail_df.empty else [])
-    ws.column_dimensions["A"].width = max(ws.column_dimensions["A"].width or 0, 14)
+    _autofit_sheet(ws, header_row=header_row)
     ws.freeze_panes = f"A{header_row + 1}"
 
 
@@ -332,10 +374,9 @@ def _write_raw_detail_sheet(wb: Workbook, detail_df: pd.DataFrame, period_label:
                 cell.number_format = CURRENCY_FMT if col_name == "Tổng Doanh Số" else INT_FMT
                 cell.alignment = Alignment(horizontal="right", vertical="center", indent=1)
             else:
-                cell.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+                cell.alignment = Alignment(horizontal="left", vertical="center", indent=1, wrap_text=True)
 
-    _autofit_columns(ws, 1, headers, rows)
-    ws.column_dimensions["A"].width = max(ws.column_dimensions["A"].width or 0, 14)
+    _autofit_sheet(ws, header_row=header_row)
     ws.freeze_panes = f"A{first_data}"
     if rows:
         ws.auto_filter.ref = f"A{header_row}:{get_column_letter(len(headers))}{first_data + len(rows) - 1}"

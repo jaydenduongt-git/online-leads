@@ -71,7 +71,7 @@ class OnlineLeadsTests(unittest.TestCase):
         df = pd.DataFrame(
             {
                 "Mã KH": ["KH001", "KH001", "KH002"],
-                "Tên KH": ["Khách Test", "Khách Test (A)", "Khách Hai"],
+                "Tên KH": ["Khách Test", "Khách Test (A)", "Công Ty TNHH Thương Mại Dịch Vụ Thực Phẩm Phú Minh Khang Chi Nhánh Miền Nam Rất Dài"],
                 "Tháng": ["2026-12", "2026-11", "2026-12"],
                 "Ngày Tạo Mã": ["01/11/2026", "01/11/2026", "05/12/2026"],
                 "Ngày giao dịch cuối": ["08/12/2026", "30/11/2026", "07/12/2026"],
@@ -104,6 +104,8 @@ class OnlineLeadsTests(unittest.TestCase):
             self.assertEqual(wb["Raw Detail"].sheet_state, "visible")
             self.assertEqual(wb["Raw Detail"]["C5"].value, "2026-12")
             self.assertEqual(wb["Raw Detail"]["C7"].value, "2026-11")
+            self.assertGreater(wb["Raw Detail"].column_dimensions["B"].width, 40)
+            self.assertGreater(wb["Raw Detail"].row_dimensions[5].height, 24.0)
             for hidden_name in ("Summary by Customer", "Monthly Detail", "Dashboard"):
                 self.assertEqual(wb[hidden_name].sheet_state, "hidden")
 
