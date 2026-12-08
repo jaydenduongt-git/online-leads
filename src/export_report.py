@@ -1,4 +1,4 @@
-"""Query converted Online Leads sales and export a PMK-themed Excel report."""
+"""Query converted Online Leads sales and export a canonical PMK_THEME Excel workbook."""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 
 from openpyxl import Workbook
+from openpyxl.chart import BarChart, Reference
+from openpyxl.drawing.image import Image as XLImage
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 import pandas as pd
@@ -17,12 +19,41 @@ from psycopg2 import sql
 from src.config import REPO_ROOT, get_db_config, load_env, setup_logger
 
 SQL_REPORT_PATH = REPO_ROOT / "sql" / "reports" / "online_leads_converted_sales.sql"
+LOGO_PATH = REPO_ROOT / "assets" / "pmk_logo.png"
 
-PMK_DARK_GREEN = "1B4332"
-PMK_ACCENT_GOLD = "D4A338"
-PMK_ZEBRA = "F5F8F6"
-PMK_BORDER = "D1DFD8"
-PMK_TEXT = "1F2937"
+# Canonical PMK_THEME Editorial Palette
+HEADER_FILL = PatternFill("solid", fgColor="1B4332")
+GOLD_FILL = PatternFill("solid", fgColor="D4A338")
+WHITE_FILL = PatternFill("solid", fgColor="FFFFFF")
+ZEBRA_FILL = PatternFill("solid", fgColor="F5F8F6")
+TOTAL_FILL = PatternFill("solid", fgColor="FFFFFF")
+
+TITLE_FONT = Font(name="Arial", size=14, bold=True, color="1B4332")
+SUBTITLE_FONT = Font(name="Arial", size=9, italic=True, color="4A5550")
+HERO_FONT = Font(name="Arial", size=15, bold=True, color="FFFFFF")
+HERO_SUB_FONT = Font(name="Arial", size=9, italic=True, color="FFFFFF")
+KPI_LABEL_FONT = Font(name="Arial", size=8, bold=True, color="4A5550")
+KPI_VAL_FONT = Font(name="Arial", size=18, bold=True, color="1B4332")
+HEADER_FONT = Font(name="Arial", size=10, bold=True, color="FFFFFF")
+BODY_FONT = Font(name="Arial", size=10, color="000000")
+BOLD_FONT = Font(name="Arial", size=10, bold=True, color="000000")
+ROLLUP_FONT = Font(name="Arial", size=10, bold=True, color="1B4332")
+
+H_LIGHT = Side(border_style="thin", color="D1DFD8")
+V_DOTTED = Side(border_style="dotted", color="D1DFD8")
+MED_GREEN = Side(border_style="medium", color="1B4332")
+THIN_GREEN = Side(border_style="thin", color="1B4332")
+DOUBLE_GREEN = Side(border_style="double", color="1B4332")
+GOLD_MED = Side(border_style="medium", color="D4A338")
+GOLD_THIN = Side(border_style="thin", color="D4A338")
+
+HEADER_BORDER = Border(top=MED_GREEN, bottom=GOLD_MED, left=V_DOTTED, right=V_DOTTED)
+DATA_BORDER = Border(bottom=H_LIGHT, left=V_DOTTED, right=V_DOTTED)
+ROLLUP_BORDER = Border(top=THIN_GREEN, bottom=H_LIGHT, left=V_DOTTED, right=V_DOTTED)
+TOTAL_BORDER = Border(top=THIN_GREEN, bottom=DOUBLE_GREEN, left=V_DOTTED, right=V_DOTTED)
+
+CURRENCY_FMT = '#,##0;(#,##0);"-"'
+INT_FMT = '#,##0;(#,##0);"-"'
 
 
 def build_report_query(mv_schema: str, leads_schema: str, sql_path: Path = SQL_REPORT_PATH) -> sql.Composed:
@@ -41,53 +72,355 @@ def build_report_query(mv_schema: str, leads_schema: str, sql_path: Path = SQL_R
     return sql.Composed(composed_parts)
 
 
-def write_styled_excel(df: pd.DataFrame, out_path: Path, title: str) -> Path:
-    """Write report DataFrame to a PMK-themed Excel workbook."""
+def _attach_logo(ws, *, size_px: int = 76) -> None:
+    """Attach the 76x76 px PMK logo in top-left A1 if the asset file exists."""
+    if not LOGO_PATH.is_file():
+        return
+    img = XLImage(str(LOGO_PATH))
+    img.width = size_px
+    img.height = size_px
+    ws.add_image(img, "A1")
+
+
+def _add_masthead(ws, title: str, subtitle: str) -> int:
+    """Add canonical PMK_THEME masthead (32pt/22pt/10pt spacer + 76x76 logo) and return header row."""
+    ws.views.sheetView[0].showGridLines = False
+    ws.row_dimensions[1].height = 32
+    ws.row_dimensions[2].height = 22
+    ws.row_dimensions[3].height = 10
+    ws.column_dimensions["A"].width = max(ws.column_dimensions["A"].width or 0, 14)
+
+    _attach_logo(ws, size_px=76)
+    ws["B1"] = title
+    ws["B1"].font = TITLE_FONT
+    ws["B1"].alignment = Alignment(horizontal="left", vertical="bottom")
+    ws["B2"] = subtitle
+    ws["B2"].font = SUBTITLE_FONT
+    ws["B2"].alignment = Alignment(horizontal="left", vertical="top")
+    return 4
+
+
+def _style_header_row(ws, row_idx: int, headers: list[str]) -> None:
+    ws.row_dimensions[row_idx].height = 28
+    for col_idx, name in enumerate(headers, start=1):
+        cell = ws.cell(row=row_idx, column=col_idx, value=name)
+        cell.font = HEADER_FONT
+        cell.fill = HEADER_FILL
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = HEADER_BORDER
+
+
+def _autofit_columns(ws, start_col: int, headers: list[str], rows: list[tuple], *, min_w: int = 12, max_w: int = 38) -> None:
+    for idx, col_name in enumerate(headers, start=start_col):
+        sample_vals = [len(str(r[idx - start_col])) for r in rows[:200] if r[idx - start_col] is not None]
+        best = max([len(str(col_name))] + sample_vals) + 5
+        ws.column_dimensions[get_column_letter(idx)].width = min(max(best, min_w), max_w)
+
+
+def build_summary_df(detail_df: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate converted leads sales by immutable Mã KH (one row per customer)."""
+    if detail_df.empty:
+        return pd.DataFrame(
+            columns=[
+                "Mã KH",
+                "Tên KH",
+                "Số Tháng Có Đơn",
+                "Ngày Tạo Mã",
+                "Ngày Giao Dịch Cuối",
+                "Tổng Doanh Số",
+                "Tổng Số Đơn Hàng",
+            ]
+        )
+
+    work = detail_df.copy()
+    work["Mã KH"] = work["Mã KH"].astype(str).str.strip()
+    work["Tổng Doanh Số"] = pd.to_numeric(work["Tổng Doanh Số"], errors="coerce").fillna(0.0)
+    work["Tổng Số Đơn Hàng"] = pd.to_numeric(work["Tổng Số Đơn Hàng"], errors="coerce").fillna(0).astype(int)
+    work["_last_dt"] = pd.to_datetime(work["Ngày giao dịch cuối"], format="%d/%m/%Y", errors="coerce")
+
+    grouped = (
+        work.sort_values(["Mã KH", "_last_dt"], ascending=[True, False])
+        .groupby("Mã KH", as_index=False, sort=False)
+        .agg(
+            **{
+                "Tên KH": ("Tên KH", "first"),
+                "Số Tháng Có Đơn": ("Tháng", "nunique"),
+                "Ngày Tạo Mã": ("Ngày Tạo Mã", "first"),
+                "Ngày Giao Dịch Cuối": ("Ngày giao dịch cuối", "first"),
+                "Tổng Doanh Số": ("Tổng Doanh Số", "sum"),
+                "Tổng Số Đơn Hàng": ("Tổng Số Đơn Hàng", "sum"),
+            }
+        )
+        .sort_values("Tổng Doanh Số", ascending=False)
+        .reset_index(drop=True)
+    )
+    return grouped
+
+
+def _write_summary_sheet(wb: Workbook, summary_df: pd.DataFrame, period_label: str) -> int:
+    ws = wb.active
+    ws.title = "Summary by Customer"
+    header_row = _add_masthead(
+        ws,
+        f"PHÚ MINH KHANG — ONLINE LEADS SALES SUMMARY ({period_label})",
+        f"Converted Leads (Status 07%) | {len(summary_df)} unique customers",
+    )
+    headers = list(summary_df.columns)
+    _style_header_row(ws, header_row, headers)
+
+    rows = list(summary_df.itertuples(index=False, name=None))
+    first_data = header_row + 1
+    for offset, row_vals in enumerate(rows):
+        r_idx = first_data + offset
+        ws.row_dimensions[r_idx].height = 24
+        fill = ZEBRA_FILL if offset % 2 == 1 else WHITE_FILL
+        for c_idx, val in enumerate(row_vals, start=1):
+            col_name = headers[c_idx - 1]
+            cell = ws.cell(row=r_idx, column=c_idx, value=val)
+            cell.font = BODY_FONT
+            cell.fill = fill
+            cell.border = DATA_BORDER
+            if col_name in ("Tổng Doanh Số", "Tổng Số Đơn Hàng", "Số Tháng Có Đơn"):
+                cell.number_format = CURRENCY_FMT if col_name == "Tổng Doanh Số" else INT_FMT
+                cell.alignment = Alignment(horizontal="right", vertical="center", indent=1)
+            else:
+                cell.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+
+    last_data = first_data + len(rows) - 1
+    total_row = last_data + 1 if rows else first_data
+    ws.row_dimensions[total_row].height = 26
+    for c_idx, col_name in enumerate(headers, start=1):
+        col_ltr = get_column_letter(c_idx)
+        cell = ws.cell(row=total_row, column=c_idx)
+        cell.font = ROLLUP_FONT
+        cell.fill = TOTAL_FILL
+        cell.border = TOTAL_BORDER
+        if c_idx == 1:
+            cell.value = "TOTAL"
+            cell.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        elif col_name == "Tên KH" and rows:
+            cell.value = f'=COUNTA(A{first_data}:A{last_data})'
+            cell.number_format = INT_FMT
+            cell.alignment = Alignment(horizontal="right", vertical="center", indent=1)
+        elif col_name in ("Tổng Doanh Số", "Tổng Số Đơn Hàng", "Số Tháng Có Đơn") and rows:
+            cell.value = f"=SUM({col_ltr}{first_data}:{col_ltr}{last_data})"
+            cell.number_format = CURRENCY_FMT if col_name == "Tổng Doanh Số" else INT_FMT
+            cell.alignment = Alignment(horizontal="right", vertical="center", indent=1)
+
+    _autofit_columns(ws, 1, headers, rows)
+    ws.column_dimensions["A"].width = max(ws.column_dimensions["A"].width or 0, 14)
+    ws.freeze_panes = f"A{first_data}"
+    if rows:
+        ws.auto_filter.ref = f"A{header_row}:{get_column_letter(len(headers))}{last_data}"
+    return total_row
+
+
+def _write_monthly_rollup_sheet(wb: Workbook, detail_df: pd.DataFrame, period_label: str) -> None:
+    ws = wb.create_sheet("Monthly Detail")
+    header_row = _add_masthead(
+        ws,
+        f"PHÚ MINH KHANG — ONLINE LEADS MONTHLY ROLLUP ({period_label})",
+        "Grouped by Customer ID (Mã KH) with collapsible monthly rows (=SUBTOTAL)",
+    )
+    headers = ["Mã KH", "Tên KH", "Tháng", "Ngày Tạo Mã", "Ngày giao dịch cuối", "Tổng Doanh Số", "Tổng Số Đơn Hàng"]
+    _style_header_row(ws, header_row, headers)
+
+    cur_row = header_row + 1
+    rollup_rows: list[int] = []
+    if not detail_df.empty:
+        work = detail_df.copy()
+        work["Mã KH"] = work["Mã KH"].astype(str).str.strip()
+        work["Tổng Doanh Số"] = pd.to_numeric(work["Tổng Doanh Số"], errors="coerce").fillna(0.0)
+        work["Tổng Số Đơn Hàng"] = pd.to_numeric(work["Tổng Số Đơn Hàng"], errors="coerce").fillna(0).astype(int)
+
+        cust_order = (
+            work.groupby("Mã KH", as_index=False)["Tổng Doanh Số"]
+            .sum()
+            .sort_values("Tổng Doanh Số", ascending=False)["Mã KH"]
+            .tolist()
+        )
+        for cust_code in cust_order:
+            sub = work[work["Mã KH"] == cust_code].sort_values("Tháng", ascending=False)
+            rollup_row = cur_row
+            rollup_rows.append(rollup_row)
+            first_child = rollup_row + 1
+            last_child = rollup_row + len(sub)
+
+            ws.row_dimensions[rollup_row].height = 24
+            cust_name = str(sub.iloc[0]["Tên KH"] or "")
+            created = sub.iloc[0]["Ngày Tạo Mã"]
+            last_tx = sub.iloc[0]["Ngày giao dịch cuối"]
+            rollup_vals = [
+                cust_code,
+                cust_name,
+                f"{len(sub)} tháng",
+                created,
+                last_tx,
+                f"=SUBTOTAL(9,F{first_child}:F{last_child})",
+                f"=SUBTOTAL(9,G{first_child}:G{last_child})",
+            ]
+            for c_idx, val in enumerate(rollup_vals, start=1):
+                cell = ws.cell(row=rollup_row, column=c_idx, value=val)
+                cell.font = ROLLUP_FONT
+                cell.fill = ZEBRA_FILL
+                cell.border = ROLLUP_BORDER
+                if c_idx in (6, 7):
+                    cell.number_format = CURRENCY_FMT if c_idx == 6 else INT_FMT
+                    cell.alignment = Alignment(horizontal="right", vertical="center", indent=1)
+                else:
+                    cell.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+
+            cur_row += 1
+            for row_vals in sub[headers].itertuples(index=False, name=None):
+                ws.row_dimensions[cur_row].height = 22
+                ws.row_dimensions[cur_row].outlineLevel = 1
+                ws.row_dimensions[cur_row].hidden = True
+                for c_idx, val in enumerate(row_vals, start=1):
+                    cell = ws.cell(row=cur_row, column=c_idx, value=val)
+                    cell.font = BODY_FONT
+                    cell.fill = WHITE_FILL
+                    cell.border = DATA_BORDER
+                    if c_idx in (6, 7):
+                        cell.number_format = CURRENCY_FMT if c_idx == 6 else INT_FMT
+                        cell.alignment = Alignment(horizontal="right", vertical="center", indent=1)
+                    else:
+                        cell.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+                cur_row += 1
+
+    grand_row = cur_row
+    ws.row_dimensions[grand_row].height = 26
+    first_data = header_row + 1
+    last_data = max(grand_row - 1, first_data)
+    for c_idx in range(1, len(headers) + 1):
+        col_ltr = get_column_letter(c_idx)
+        cell = ws.cell(row=grand_row, column=c_idx)
+        cell.font = ROLLUP_FONT
+        cell.fill = TOTAL_FILL
+        cell.border = TOTAL_BORDER
+        if c_idx == 1:
+            cell.value = "GRAND TOTAL"
+            cell.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        elif c_idx in (6, 7) and rollup_rows:
+            cell.value = f"=SUBTOTAL(9,{col_ltr}{first_data}:{col_ltr}{last_data})"
+            cell.number_format = CURRENCY_FMT if c_idx == 6 else INT_FMT
+            cell.alignment = Alignment(horizontal="right", vertical="center", indent=1)
+
+    ws.sheet_properties.outlinePr.summaryBelow = False
+    _autofit_columns(ws, 1, headers, list(detail_df[headers].itertuples(index=False, name=None)) if not detail_df.empty else [])
+    ws.column_dimensions["A"].width = max(ws.column_dimensions["A"].width or 0, 14)
+    ws.freeze_panes = f"A{header_row + 1}"
+
+
+def _write_raw_detail_sheet(wb: Workbook, detail_df: pd.DataFrame, period_label: str) -> None:
+    ws = wb.create_sheet("Raw Detail")
+    header_row = _add_masthead(
+        ws,
+        f"PHÚ MINH KHANG — ONLINE LEADS RAW DETAIL ({period_label})",
+        f"Flat filterable SQL output | {len(detail_df)} rows",
+    )
+    headers = list(detail_df.columns)
+    _style_header_row(ws, header_row, headers)
+
+    rows = list(detail_df.itertuples(index=False, name=None))
+    first_data = header_row + 1
+    for offset, row_vals in enumerate(rows):
+        r_idx = first_data + offset
+        ws.row_dimensions[r_idx].height = 24
+        fill = ZEBRA_FILL if offset % 2 == 1 else WHITE_FILL
+        for c_idx, val in enumerate(row_vals, start=1):
+            col_name = headers[c_idx - 1]
+            cell = ws.cell(row=r_idx, column=c_idx, value=val)
+            cell.font = BODY_FONT
+            cell.fill = fill
+            cell.border = DATA_BORDER
+            if col_name in ("Tổng Doanh Số", "Tổng Số Đơn Hàng"):
+                cell.number_format = CURRENCY_FMT if col_name == "Tổng Doanh Số" else INT_FMT
+                cell.alignment = Alignment(horizontal="right", vertical="center", indent=1)
+            else:
+                cell.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+
+    _autofit_columns(ws, 1, headers, rows)
+    ws.column_dimensions["A"].width = max(ws.column_dimensions["A"].width or 0, 14)
+    ws.freeze_panes = f"A{first_data}"
+    if rows:
+        ws.auto_filter.ref = f"A{header_row}:{get_column_letter(len(headers))}{first_data + len(rows) - 1}"
+
+
+def _write_dashboard_sheet(wb: Workbook, summary_df: pd.DataFrame, summary_total_row: int, period_label: str) -> None:
+    ws = wb.create_sheet("Dashboard")
+    ws.views.sheetView[0].showGridLines = False
+    ws.row_dimensions[1].height = 36
+    ws.row_dimensions[2].height = 22
+    ws.row_dimensions[3].height = 10
+    ws.column_dimensions["A"].width = 14
+    _attach_logo(ws, size_px=76)
+
+    for col_idx in range(2, 9):
+        for r_idx in (1, 2):
+            c = ws.cell(row=r_idx, column=col_idx)
+            c.fill = HEADER_FILL
+    ws.merge_cells("B1:H1")
+    ws["B1"] = f"PHÚ MINH KHANG — ONLINE LEADS EXECUTIVE DASHBOARD ({period_label})"
+    ws["B1"].font = HERO_FONT
+    ws["B1"].alignment = Alignment(horizontal="left", vertical="bottom", indent=1)
+    ws.merge_cells("B2:H2")
+    ws["B2"] = "Live KPIs linked to Summary by Customer | Converted Leads (07%)"
+    ws["B2"].font = HERO_SUB_FONT
+    ws["B2"].alignment = Alignment(horizontal="left", vertical="top", indent=1)
+
+    # KPI Strip
+    ws.row_dimensions[4].height = 18
+    ws.row_dimensions[5].height = 34
+    kpis = [
+        ("B", "CONVERTED LEADS", f"='Summary by Customer'!B{summary_total_row}", INT_FMT),
+        ("D", "TOTAL REVENUE (VND)", f"='Summary by Customer'!F{summary_total_row}", CURRENCY_FMT),
+        ("F", "TOTAL ORDERS", f"='Summary by Customer'!G{summary_total_row}", INT_FMT),
+        (
+            "H",
+            "AVG REVENUE / LEAD",
+            f"=IFERROR('Summary by Customer'!F{summary_total_row}/'Summary by Customer'!B{summary_total_row},0)",
+            CURRENCY_FMT,
+        ),
+    ]
+    for col_ltr, label, formula, num_fmt in kpis:
+        lbl = ws[f"{col_ltr}4"]
+        lbl.value = label
+        lbl.font = KPI_LABEL_FONT
+        lbl.alignment = Alignment(horizontal="left", vertical="bottom")
+        val = ws[f"{col_ltr}5"]
+        val.value = formula
+        val.font = KPI_VAL_FONT
+        val.number_format = num_fmt
+        val.border = Border(bottom=GOLD_MED)
+        val.alignment = Alignment(horizontal="left", vertical="center")
+        ws.column_dimensions[col_ltr].width = 24
+
+    if not summary_df.empty:
+        top_n = min(10, len(summary_df))
+        chart = BarChart()
+        chart.type = "col"
+        chart.style = 10
+        chart.title = "Top 10 Converted Leads by Revenue"
+        chart.y_axis.title = "Revenue (VND)"
+        chart.legend = None
+        data_ref = Reference(wb["Summary by Customer"], min_col=6, min_row=4, max_row=4 + top_n)
+        cats_ref = Reference(wb["Summary by Customer"], min_col=1, min_row=5, max_row=4 + top_n)
+        chart.add_data(data_ref, titles_from_data=True)
+        chart.set_categories(cats_ref)
+        chart.width = 22
+        chart.height = 12
+        ws.add_chart(chart, "B7")
+
+
+def write_styled_excel(df: pd.DataFrame, out_path: Path, title: str = "All Months") -> Path:
+    """Write a canonical 4-tab PMK_THEME workbook (Summary, Monthly Detail, Raw Detail, Dashboard)."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     wb = Workbook()
-    ws = wb.active
-    ws.title = "Online Leads Sales"
-    ws.views.sheetView[0].showGridLines = False
-
-    thin = Side(border_style="thin", color=PMK_BORDER)
-    dotted = Side(border_style="dotted", color=PMK_BORDER)
-    gold_bottom = Side(border_style="medium", color=PMK_ACCENT_GOLD)
-
-    ws["A1"] = title
-    ws["A1"].font = Font(name="Arial", size=14, bold=True, color=PMK_DARK_GREEN)
-    ws.row_dimensions[1].height = 24
-
-    headers = list(df.columns)
-    header_row = 3
-    ws.row_dimensions[header_row].height = 26
-    for col_idx, col_name in enumerate(headers, start=1):
-        cell = ws.cell(row=header_row, column=col_idx, value=col_name)
-        cell.font = Font(name="Arial", size=10, bold=True, color="FFFFFF")
-        cell.fill = PatternFill("solid", fgColor=PMK_DARK_GREEN)
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-        cell.border = Border(bottom=gold_bottom, left=dotted, right=dotted)
-
-    for row_offset, row_vals in enumerate(df.itertuples(index=False, name=None), start=1):
-        r_idx = header_row + row_offset
-        ws.row_dimensions[r_idx].height = 20
-        fill = PatternFill("solid", fgColor=PMK_ZEBRA if row_offset % 2 == 0 else "FFFFFF")
-        for col_idx, val in enumerate(row_vals, start=1):
-            col_name = headers[col_idx - 1]
-            cell = ws.cell(row=r_idx, column=col_idx, value=val)
-            cell.font = Font(name="Arial", size=10, color=PMK_TEXT)
-            cell.fill = fill
-            cell.border = Border(bottom=thin, left=dotted, right=dotted)
-            if col_name in ("Tổng Doanh Số", "Tổng Số Đơn Hàng"):
-                cell.number_format = "#,##0;(#,##0);\"-\""
-                cell.alignment = Alignment(horizontal="right", vertical="center")
-            else:
-                cell.alignment = Alignment(horizontal="left", vertical="center")
-
-    for col_idx, col_name in enumerate(headers, start=1):
-        max_len = max([len(str(col_name))] + [len(str(v)) for v in df[col_name].dropna().head(200)])
-        ws.column_dimensions[get_column_letter(col_idx)].width = min(max(max_len + 4, 12), 40)
-
-    ws.freeze_panes = f"A{header_row + 1}"
+    summary_df = build_summary_df(df)
+    summary_total_row = _write_summary_sheet(wb, summary_df, period_label=title)
+    _write_monthly_rollup_sheet(wb, df, period_label=title)
+    _write_raw_detail_sheet(wb, df, period_label=title)
+    _write_dashboard_sheet(wb, summary_df, summary_total_row=summary_total_row, period_label=title)
     wb.save(out_path)
     return out_path
 
@@ -111,9 +444,9 @@ def run_report(
         columns = [desc[0] for desc in cur.description]
 
     df = pd.DataFrame(rows, columns=columns)
-    title = f"PMK Online Leads Sales ({year_month or 'All Months'})"
-    write_styled_excel(df, out_path, title=title)
-    logger.info("Exported %d rows to %s", len(df), out_path)
+    period_label = year_month or "All Months"
+    write_styled_excel(df, out_path, title=period_label)
+    logger.info("Exported %d rows to %s (PMK_THEME 4-tab workbook)", len(df), out_path)
     return out_path
 
 

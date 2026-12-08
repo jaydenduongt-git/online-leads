@@ -8,10 +8,11 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from openpyxl import load_workbook
 import pandas as pd
 import psycopg2
 
-from src.export_report import build_report_query, write_styled_excel
+from src.export_report import build_report_query, build_summary_df, write_styled_excel
 from src.ingest_leads import (
     clean_leads_dataframe,
     resolve_snapshot_windows,
@@ -71,23 +72,39 @@ class OnlineLeadsTests(unittest.TestCase):
         self.assertIn("preProd", sql_text)
         self.assertIn("staging", sql_text)
 
-    def test_write_styled_excel_creates_workbook(self) -> None:
+    def test_write_styled_excel_creates_canonical_pmk_workbook(self) -> None:
         df = pd.DataFrame(
             {
-                "Mã KH": ["KH001"],
-                "Tên KH": ["Khách Test"],
-                "Tháng": ["2026-11"],
-                "Ngày Tạo Mã": ["01/11/2026"],
-                "Ngày giao dịch cuối": ["30/11/2026"],
-                "Tổng Doanh Số": [1500000],
-                "Tổng Số Đơn Hàng": [3],
+                "Mã KH": ["KH001", "KH001", "KH002"],
+                "Tên KH": ["Khách Test", "Khách Test (A)", "Khách Hai"],
+                "Tháng": ["2026-12", "2026-11", "2026-12"],
+                "Ngày Tạo Mã": ["01/11/2026", "01/11/2026", "05/12/2026"],
+                "Ngày giao dịch cuối": ["08/12/2026", "30/11/2026", "07/12/2026"],
+                "Tổng Doanh Số": [1500000, 500000, 2000000],
+                "Tổng Số Đơn Hàng": [3, 1, 2],
             }
         )
+        summary = build_summary_df(df)
+        self.assertEqual(len(summary), 2)
+        self.assertEqual(float(summary["Tổng Doanh Số"].sum()), 4000000.0)
         with tempfile.TemporaryDirectory() as tmpdir:
             out_path = Path(tmpdir) / "report.xlsx"
-            write_styled_excel(df, out_path, title="Test Report")
+            write_styled_excel(df, out_path, title="All Months")
             self.assertTrue(out_path.exists())
-            self.assertGreater(out_path.stat().st_size, 0)
+            wb = load_workbook(out_path)
+            self.assertEqual(
+                wb.sheetnames,
+                ["Summary by Customer", "Monthly Detail", "Raw Detail", "Dashboard"],
+            )
+            ws_sum = wb["Summary by Customer"]
+            self.assertFalse(ws_sum.views.sheetView[0].showGridLines)
+            self.assertEqual(ws_sum["A7"].value, "TOTAL")
+            self.assertIn("=SUM(", str(ws_sum["F7"].value))
+            self.assertGreaterEqual(len(ws_sum._images), 1)
+
+            ws_mon = wb["Monthly Detail"]
+            self.assertIn("=SUBTOTAL(9,", str(ws_mon["F5"].value))
+            self.assertEqual(ws_mon.row_dimensions[6].outlineLevel, 1)
 
 
 class _DummyCtx:
