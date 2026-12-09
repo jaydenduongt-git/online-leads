@@ -654,6 +654,16 @@ def deliver_report_email(
     if not rcpts:
         raise RuntimeError("No recipients configured (NON_PROD_RECIPIENT_EMAIL / RECIPIENT_EMAIL).")
 
+    owners = {
+        e.lower()
+        for env_k in ("BUSINESS_RULES_RECIPIENT_EMAILS", "ADMIN_ALERT_EMAIL")
+        for e in _parse_emails(os.getenv(env_k, ""))
+    }
+    if not is_prod:
+        owners |= {e.lower() for e in _parse_emails(os.getenv("NON_PROD_RECIPIENT_EMAIL", ""))}
+    owner_rcpts = [r for r in rcpts if r.lower() in owners]
+    other_rcpts = [r for r in rcpts if r.lower() not in owners]
+
     rev = float(pd.to_numeric(df["Tổng Doanh Số"], errors="coerce").fillna(0).sum()) if not df.empty and "Tổng Doanh Số" in df.columns else 0.0
     orders = int(pd.to_numeric(df["Tổng Số Đơn Hàng"], errors="coerce").fillna(0).sum()) if not df.empty and "Tổng Số Đơn Hàng" in df.columns else 0
     customers = int(df["Mã KH"].nunique()) if not df.empty and "Mã KH" in df.columns else 0
@@ -689,32 +699,40 @@ def deliver_report_email(
   </table>
 </body></html>"""
 
-    msg = MIMEMultipart("related")
-    msg["From"] = sender
-    msg["To"] = ", ".join(rcpts)
-    msg["Subject"] = subject
+    def _send_one(target_rcpts: list[str], attachment: Path) -> None:
+        msg = MIMEMultipart("related")
+        msg["From"] = sender
+        msg["To"] = ", ".join(target_rcpts)
+        msg["Subject"] = subject
 
-    alt = MIMEMultipart("alternative")
-    alt.attach(MIMEText(f"Báo cáo Online Leads ({period_label}) — {len(df)} dòng, {rev:,.0f} VND.\n{env_line}", "plain", "utf-8"))
-    alt.attach(MIMEText(html_body, "html", "utf-8"))
-    msg.attach(alt)
+        alt = MIMEMultipart("alternative")
+        alt.attach(MIMEText(f"Báo cáo Online Leads ({period_label}) — {len(df)} dòng, {rev:,.0f} VND.\n{env_line}", "plain", "utf-8"))
+        alt.attach(MIMEText(html_body, "html", "utf-8"))
+        msg.attach(alt)
 
-    if has_logo:
-        with open(LOGO_PATH, "rb") as f:
-            img = MIMEImage(f.read(), _subtype="png")
-            img.add_header("Content-ID", f"<{logo_cid}>")
-            img.add_header("Content-Disposition", "inline", filename="pmk_logo.png")
-            msg.attach(img)
+        if has_logo:
+            with open(LOGO_PATH, "rb") as f:
+                img = MIMEImage(f.read(), _subtype="png")
+                img.add_header("Content-ID", f"<{logo_cid}>")
+                img.add_header("Content-Disposition", "inline", filename="pmk_logo.png")
+                msg.attach(img)
 
-    with open(xlsx_path, "rb") as f:
-        att = MIMEApplication(f.read(), Name=xlsx_path.name)
-        att["Content-Disposition"] = f'attachment; filename="{xlsx_path.name}"'
-        msg.attach(att)
+        with open(attachment, "rb") as f:
+            att = MIMEApplication(f.read(), Name=attachment.name)
+            att["Content-Disposition"] = f'attachment; filename="{attachment.name}"'
+            msg.attach(att)
 
-    with smtplib.SMTP("smtp.gmail.com", 587, timeout=60) as srv:
-        srv.starttls()
-        srv.login(sender, password)
-        srv.sendmail(sender, rcpts, msg.as_string())
+        with smtplib.SMTP("smtp.gmail.com", 587, timeout=60) as srv:
+            srv.starttls()
+            srv.login(sender, password)
+            srv.sendmail(sender, target_rcpts, msg.as_string())
+
+    if other_rcpts:
+        no_rules_path = xlsx_path.with_name(f"{xlsx_path.stem}_std{xlsx_path.suffix}")
+        write_styled_excel(df, no_rules_path, title=period_label, env_line=env_line, sync_line=sync_line, include_business_rules=False)
+        _send_one(other_rcpts, no_rules_path)
+    if owner_rcpts:
+        _send_one(owner_rcpts, xlsx_path)
     logger.info("Sent %s (%d rows) to %s", xlsx_path.name, len(df), ", ".join(rcpts))
     return len(rcpts)
 
