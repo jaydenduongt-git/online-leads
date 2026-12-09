@@ -604,10 +604,9 @@ def write_styled_excel(
     _write_raw_detail_sheet(wb, df, period_label=title, env_line=env_line, sync_line=sync_line)
     _write_dashboard_sheet(wb, summary_df, summary_total_row=summary_total_row, period_label=title)
     _write_business_rules_sheet(wb, period_label=title, env_line=env_line, sync_line=sync_line)
-    for name in ("Summary by Customer", "Monthly Detail", "Dashboard"):
+    for name in ("Summary by Customer", "Monthly Detail", "Dashboard", "Quy Tắc Nghiệp Vụ"):
         wb[name].sheet_state = "hidden"
     wb["Raw Detail"].sheet_state = "visible"
-    wb["Quy Tắc Nghiệp Vụ"].sheet_state = "visible"
     wb.active = wb["Raw Detail"]
     wb.save(out_path)
     return out_path
