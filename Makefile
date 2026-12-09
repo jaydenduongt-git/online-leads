@@ -1,4 +1,4 @@
-PYTHON ?= python3
+PYTHON ?= $(shell test -x .venv/bin/python && echo .venv/bin/python || echo python3)
 RUFF ?= $(shell command -v ruff 2>/dev/null || echo ../data-platform/ingestion/pmk_dw_preprod/.venv/bin/ruff)
 
 .PHONY: lint test check sync-skills ingest report run all local-ingest local-report local-run
