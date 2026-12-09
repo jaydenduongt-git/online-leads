@@ -28,5 +28,5 @@ local-report: report
 local-run: run
 
 sync-skills:
-	"$(PYTHON)" "../../../../scripts/sync_skills.py" --dest .agents/skills --skills project-discovery python-engineering sql-engineering safe-database-change data-pipeline-analysis contract-and-integration-testing excel-reporting
-	"$(PYTHON)" "../../../../scripts/sync_skills.py" --dest .agents/skills --skills project-discovery python-engineering sql-engineering safe-database-change data-pipeline-analysis contract-and-integration-testing excel-reporting --check
+	"$(PYTHON)" "../../../../scripts/syncSkills.py" --dest .agents/skills --skills project-discovery python-engineering sql-engineering safe-database-change data-pipeline-analysis contract-and-integration-testing excel-reporting
+	"$(PYTHON)" "../../../../scripts/syncSkills.py" --dest .agents/skills --skills project-discovery python-engineering sql-engineering safe-database-change data-pipeline-analysis contract-and-integration-testing excel-reporting --check
