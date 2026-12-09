@@ -13,10 +13,10 @@ test:
 check: lint test
 
 ingest:
-	"$(PYTHON)" -m src.ingest_leads
+	"$(PYTHON)" -m src.ingestOnlineLeadsGsheet
 
 report:
-	"$(PYTHON)" -m src.export_report
+	"$(PYTHON)" -m src.exportOnlineLeadsReport
 
 run: ingest report
 
