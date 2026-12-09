@@ -524,6 +524,69 @@ def _fetch_report_provenance(cur, db_ctx: ReportDbContext) -> tuple[str, str]:
     return env_line, sync_line
 
 
+def _write_business_rules_sheet(wb: Workbook, *, period_label: str, env_line: str, sync_line: str) -> None:
+    """Append the Vietnamese 'Quy Tắc Nghiệp Vụ' tab at the end of the online-leads workbook."""
+    ws = wb.create_sheet("Quy Tắc Nghiệp Vụ")
+    ws.views.sheetView[0].showGridLines = False
+    row = _add_masthead(
+        ws,
+        f"QUY TẮC NGHIỆP VỤ — BÁO CÁO KHÁCH HÀNG ONLINE ({period_label})",
+        env_line,
+        sync_line,
+    )
+
+    widths = [7.0, 24.0, 24.0, 44.0, 56.0, 24.0]
+    for idx, w in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(idx)].width = w
+
+    hdr_fill = HEADER_FILL
+    hdr_font = Font(name="Arial", size=10, bold=True, color="FFFFFF")
+    sec_fill = PatternFill("solid", fgColor="2D6A4F")
+    sec_font = Font(name="Arial", size=10, bold=True, color="FFFFFF")
+    body_font = Font(name="Arial", size=9.5, color="111827")
+    code_font = Font(name="Consolas", size=9, color="1E293B")
+    thin_side = Side(style="thin", color="D1D5DB")
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=6)
+    sec_cell = ws.cell(row=row, column=1, value="MA TRẬN QUY TẮC NGHIỆP VỤ & ĐIỀU KIỆN TRUY VẤN (ONLINE LEADS)")
+    sec_cell.fill = sec_fill
+    sec_cell.font = sec_font
+    sec_cell.alignment = Alignment(vertical="center", horizontal="left")
+    ws.row_dimensions[row].height = 22
+    row += 1
+
+    headers = ["STT", "Nhóm Quy Tắc", "Trường / Chỉ Tiêu", "Ý Nghĩa Nghiệp Vụ", "Điều Kiện / Công Thức SQL", "Nguồn Dữ Liệu"]
+    ws.row_dimensions[row].height = 24
+    for col_idx, hdr in enumerate(headers, start=1):
+        c = ws.cell(row=row, column=col_idx, value=hdr)
+        c.fill = hdr_fill
+        c.font = hdr_font
+        c.alignment = Alignment(vertical="center", horizontal="center", wrap_text=True)
+        c.border = cell_border
+    row += 1
+
+    rules = [
+        ("Phạm Vi & Lọc Dữ Liệu", "Hóa đơn bán hàng", "Chỉ tính hóa đơn hoàn thành hợp lệ, có ngày mua và mã hóa đơn.", 'm.status = 1 AND m."purchaseDate" IS NOT NULL AND m."invoiceId" IS NOT NULL', "mvSalesReturnsDetail"),
+        ("Phạm Vi & Lọc Dữ Liệu", "Khách hàng Online", "Chỉ lấy khách hàng phát sinh đơn từ nguồn Lead có trạng thái '07%'.", 'cs."customerCode" IN (SELECT DISTINCT TRIM("mã_kh_ra_đơn") FROM customerLeadsImport WHERE trạng_thái_hiện_tại LIKE \'07%\')', "customerLeadsImport"),
+        ("Tính Toán Chỉ Số", "Tổng Số Đơn Hàng", "Đếm số buổi mua hàng duy nhất (gộp các đơn cùng ngày trong cùng buổi AM hoặc PM).", "COUNT(DISTINCT m.\"purchaseDate\"::date::text || '-' || CASE WHEN EXTRACT(HOUR FROM m.\"purchaseDate\") < 12 THEN 'AM' ELSE 'PM' END)", "mvSalesReturnsDetail"),
+        ("Tính Toán Chỉ Số", "Tổng Doanh Số", "Doanh số thuần theo tháng = Tổng tiền hóa đơn trừ tổng tiền hàng trả lại.", 'COALESCE(s."invoiceTotal", 0) - COALESCE(r."returnTotal", 0)', "mvSalesReturnsDetail"),
+        ("Tính Toán Chỉ Số", "Tổng Số Lượng Thuần", "Số lượng thuần = Số lượng bán trừ số lượng trả lại (status = 1 / returnStatus = 1).", 'COALESCE(s."invoiceQuanity", 0) - COALESCE(r."returnQuantity", 0)', "mvSalesReturnsDetail"),
+        ("Sắp Xếp & Khử Trùng", "Thứ tự hiển thị", "Truy vấn SQL sắp theo Tổng Doanh Số giảm dần; tab Raw Detail hiển thị theo Tháng giảm dần.", 'ORDER BY cs."Tổng Doanh Số" DESC (Raw Detail: sort Tháng DESC)', "exportOnlineLeadsReport.py"),
+    ]
+    for idx, (rtype, field_name, meaning, cond, src) in enumerate(rules, start=1):
+        fill = ZEBRA_FILL if idx % 2 == 0 else WHITE_FILL
+        ws.row_dimensions[row].height = 30
+        vals = [idx, rtype, field_name, meaning, cond, src]
+        for col_idx, val in enumerate(vals, start=1):
+            c = ws.cell(row=row, column=col_idx, value=val)
+            c.fill = fill
+            c.font = code_font if col_idx == 5 else body_font
+            c.border = cell_border
+            c.alignment = Alignment(vertical="top", horizontal="center" if col_idx == 1 else "left", wrap_text=True)
+        row += 1
+
+
 def write_styled_excel(
     df: pd.DataFrame,
     out_path: Path,
@@ -540,9 +603,11 @@ def write_styled_excel(
     _write_monthly_rollup_sheet(wb, df, period_label=title, env_line=env_line, sync_line=sync_line)
     _write_raw_detail_sheet(wb, df, period_label=title, env_line=env_line, sync_line=sync_line)
     _write_dashboard_sheet(wb, summary_df, summary_total_row=summary_total_row, period_label=title)
+    _write_business_rules_sheet(wb, period_label=title, env_line=env_line, sync_line=sync_line)
     for name in ("Summary by Customer", "Monthly Detail", "Dashboard"):
         wb[name].sheet_state = "hidden"
     wb["Raw Detail"].sheet_state = "visible"
+    wb["Quy Tắc Nghiệp Vụ"].sheet_state = "visible"
     wb.active = wb["Raw Detail"]
     wb.save(out_path)
     return out_path

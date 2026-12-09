@@ -127,7 +127,7 @@ class OnlineLeadsTests(unittest.TestCase):
             wb = load_workbook(out_path)
             self.assertEqual(
                 wb.sheetnames,
-                ["Summary by Customer", "Monthly Detail", "Raw Detail", "Dashboard"],
+                ["Summary by Customer", "Monthly Detail", "Raw Detail", "Dashboard", "Quy Tắc Nghiệp Vụ"],
             )
             ws_sum = wb["Summary by Customer"]
             self.assertFalse(ws_sum.views.sheetView[0].showGridLines)
