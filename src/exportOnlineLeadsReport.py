@@ -4,9 +4,16 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime
+from email.mime.application import MIMEApplication
+from email.mime.image import MIMEImage
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+import html
 import math
 import os
 from pathlib import Path
+import smtplib
+from typing import Any
 
 from openpyxl import Workbook
 from openpyxl.chart import BarChart, Reference
@@ -594,8 +601,9 @@ def write_styled_excel(
     *,
     env_line: str = 'Env: Local preProd | Sources: "preProd"."mvSalesReturnsDetail", "preProd"."customerLeadsImport", "preProd".dim_date',
     sync_line: str = "Latest Sync — Sales: N/A | Leads: N/A | MasterRun: N/A",
+    include_business_rules: bool = True,
 ) -> Path:
-    """Write a canonical 4-tab PMK_THEME workbook (Summary, Monthly Detail, Raw Detail, Dashboard)."""
+    """Write a canonical PMK_THEME workbook (with optional hidden 'Quy Tắc Nghiệp Vụ' tab)."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     wb = Workbook()
     summary_df = build_summary_df(df)
@@ -603,13 +611,112 @@ def write_styled_excel(
     _write_monthly_rollup_sheet(wb, df, period_label=title, env_line=env_line, sync_line=sync_line)
     _write_raw_detail_sheet(wb, df, period_label=title, env_line=env_line, sync_line=sync_line)
     _write_dashboard_sheet(wb, summary_df, summary_total_row=summary_total_row, period_label=title)
-    _write_business_rules_sheet(wb, period_label=title, env_line=env_line, sync_line=sync_line)
-    for name in ("Summary by Customer", "Monthly Detail", "Dashboard", "Quy Tắc Nghiệp Vụ"):
+    hidden_tabs = ["Summary by Customer", "Monthly Detail", "Dashboard"]
+    if include_business_rules:
+        _write_business_rules_sheet(wb, period_label=title, env_line=env_line, sync_line=sync_line)
+        hidden_tabs.append("Quy Tắc Nghiệp Vụ")
+    for name in hidden_tabs:
         wb[name].sheet_state = "hidden"
     wb["Raw Detail"].sheet_state = "visible"
     wb.active = wb["Raw Detail"]
     wb.save(out_path)
     return out_path
+
+
+def _parse_emails(raw: str) -> list[str]:
+    return [e.strip() for e in raw.split(",") if e.strip()]
+
+
+def deliver_report_email(
+    df: pd.DataFrame,
+    xlsx_path: Path,
+    *,
+    period_label: str,
+    env_line: str,
+    sync_line: str,
+    schema: str,
+    logger: Any,
+) -> int:
+    """Send branded PMK_THEME HTML email + Excel attachment via Gmail SMTP."""
+    if os.getenv("SKIP_EMAIL", "false").strip().lower() in ("1", "true", "yes"):
+        logger.info("SKIP_EMAIL=true — skipping online-leads email delivery.")
+        return 0
+    sender = os.getenv("SENDER_EMAIL", "").strip()
+    password = os.getenv("SENDER_PASSWORD", "").strip()
+    if not sender or not password:
+        raise RuntimeError("SENDER_EMAIL and SENDER_PASSWORD must be configured to send online-leads email.")
+
+    is_prod = schema in ("staging", "prod")
+    if is_prod:
+        rcpts = _parse_emails(os.getenv("RECIPIENT_EMAIL", ""))
+    else:
+        rcpts = _parse_emails(os.getenv("NON_PROD_RECIPIENT_EMAIL", "")) or _parse_emails(os.getenv("ADMIN_ALERT_EMAIL", ""))
+    if not rcpts:
+        raise RuntimeError("No recipients configured (NON_PROD_RECIPIENT_EMAIL / RECIPIENT_EMAIL).")
+
+    rev = float(pd.to_numeric(df["Tổng Doanh Số"], errors="coerce").fillna(0).sum()) if not df.empty and "Tổng Doanh Số" in df.columns else 0.0
+    orders = int(pd.to_numeric(df["Tổng Số Đơn Hàng"], errors="coerce").fillna(0).sum()) if not df.empty and "Tổng Số Đơn Hàng" in df.columns else 0
+    customers = int(df["Mã KH"].nunique()) if not df.empty and "Mã KH" in df.columns else 0
+    date_lbl = datetime.now().strftime("%Y-%m-%d")
+    subject = f"[{schema}] Báo Cáo Doanh Số Online Leads ({period_label}) — {date_lbl}"
+
+    logo_cid = "pmk_logo"
+    has_logo = LOGO_PATH.is_file()
+    logo_html = f'<img src="cid:{logo_cid}" width="48" height="48" alt="PMK Logo" style="display:block;border-radius:6px;margin-right:14px;" />' if has_logo else ""
+    html_body = f"""<!doctype html>
+<html><body style="margin:0;padding:20px;background:#F7F8F7;font-family:Arial,sans-serif;color:#111827;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:680px;margin:0 auto;background:#FFFFFF;border:1px solid #D1DFD8;border-radius:8px;overflow:hidden;">
+    <tr><td style="background:#1B4332;padding:18px 22px;color:#FFFFFF;">
+      <table role="presentation" cellspacing="0" cellpadding="0"><tr>
+        <td style="vertical-align:middle;">{logo_html}</td>
+        <td style="vertical-align:middle;">
+          <div style="font-size:16px;font-weight:700;">Báo Cáo Doanh Số Khách Hàng Online Leads</div>
+          <div style="font-size:12px;color:#D1DFD8;margin-top:4px;">Kỳ báo cáo: {html.escape(period_label)} | Schema: {html.escape(schema)}</div>
+        </td>
+      </tr></table>
+    </td></tr>
+    <tr><td style="padding:18px 22px;font-size:13px;line-height:1.5;">
+      <p style="margin:0 0 12px 0;">Đính kèm là báo cáo chi tiết doanh số khách hàng Online Leads (trạng thái <code>07%</code>).</p>
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="8" style="background:#F5F8F6;border:1px solid #D1DFD8;border-radius:6px;margin-bottom:14px;">
+        <tr>
+          <td><strong>Khách hàng:</strong> {customers:,}</td>
+          <td><strong>Tổng đơn:</strong> {orders:,}</td>
+          <td><strong>Tổng doanh số:</strong> {rev:,.0f} VND</td>
+        </tr>
+      </table>
+      <div style="font-size:11px;color:#4A5550;">{html.escape(env_line)}<br/>{html.escape(sync_line)}</div>
+    </td></tr>
+  </table>
+</body></html>"""
+
+    msg = MIMEMultipart("related")
+    msg["From"] = sender
+    msg["To"] = ", ".join(rcpts)
+    msg["Subject"] = subject
+
+    alt = MIMEMultipart("alternative")
+    alt.attach(MIMEText(f"Báo cáo Online Leads ({period_label}) — {len(df)} dòng, {rev:,.0f} VND.\n{env_line}", "plain", "utf-8"))
+    alt.attach(MIMEText(html_body, "html", "utf-8"))
+    msg.attach(alt)
+
+    if has_logo:
+        with open(LOGO_PATH, "rb") as f:
+            img = MIMEImage(f.read(), _subtype="png")
+            img.add_header("Content-ID", f"<{logo_cid}>")
+            img.add_header("Content-Disposition", "inline", filename="pmk_logo.png")
+            msg.attach(img)
+
+    with open(xlsx_path, "rb") as f:
+        att = MIMEApplication(f.read(), Name=xlsx_path.name)
+        att["Content-Disposition"] = f'attachment; filename="{xlsx_path.name}"'
+        msg.attach(att)
+
+    with smtplib.SMTP("smtp.gmail.com", 587, timeout=60) as srv:
+        srv.starttls()
+        srv.login(sender, password)
+        srv.sendmail(sender, rcpts, msg.as_string())
+    logger.info("Sent %s (%d rows) to %s", xlsx_path.name, len(df), ", ".join(rcpts))
+    return len(rcpts)
 
 
 def run_report(
@@ -619,6 +726,8 @@ def run_report(
     snapshot_month: str | None,
     out_path: Path,
     log_dir: Path,
+    *,
+    send_email: bool = False,
 ) -> Path:
     """Fetch converted online-lead sales from Cloud preProd (fallback Local preProd) and export to Excel."""
     logger = setup_logger("online_leads_report", log_dir, "online_leads_report.log")
@@ -636,8 +745,25 @@ def run_report(
 
     df = pd.DataFrame(rows, columns=columns)
     period_label = year_month or "All Months"
-    write_styled_excel(df, out_path, title=period_label, env_line=env_line, sync_line=sync_line)
+    write_styled_excel(
+        df,
+        out_path,
+        title=period_label,
+        env_line=env_line,
+        sync_line=sync_line,
+        include_business_rules=True,
+    )
     logger.info("Exported %d rows to %s (%s)", len(df), out_path, db_ctx.env_label)
+    if send_email:
+        deliver_report_email(
+            df,
+            out_path,
+            period_label=period_label,
+            env_line=env_line,
+            sync_line=sync_line,
+            schema=db_ctx.schema,
+            logger=logger,
+        )
     return out_path
 
 
@@ -654,6 +780,7 @@ def main() -> None:
         default=f"online_leads_sales_{datetime.now().strftime('%Y-%m-%d')}.xlsx",
     )
     parser.add_argument("--log-dir", default=os.getenv("LOG_DIR", "logs"))
+    parser.add_argument("--send-email", action="store_true", help="Send the exported Excel report via Gmail SMTP")
     args = parser.parse_args()
 
     run_report(
@@ -663,6 +790,7 @@ def main() -> None:
         snapshot_month=args.snapshot_month,
         out_path=Path(args.output),
         log_dir=Path(args.log_dir),
+        send_email=args.send_email,
     )
 
 

@@ -18,6 +18,9 @@ ingest:
 report:
 	"$(PYTHON)" -m src.exportOnlineLeadsReport
 
+report-send:
+	"$(PYTHON)" -m src.exportOnlineLeadsReport --send-email
+
 run: ingest report
 
 all: run
@@ -25,6 +28,7 @@ all: run
 # Explicit local-* aliases (ingest targets local DB_SCHEMA; report tries Cloud preProd -> fallback Local preProd)
 local-ingest: ingest
 local-report: report
+local-report-send: report-send
 local-run: run
 
 sync-skills:
