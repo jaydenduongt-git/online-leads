@@ -49,6 +49,29 @@ def force_ipv4_sockets(timeout_seconds: int = 120) -> None:
     _IPV4_PATCHED = True
 
 
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def sanitize_spreadsheet_cell(value: object) -> object:
+    """Neutralize OWASP CSV/Excel formula injection on untrusted string cells."""
+    if isinstance(value, str) and value.startswith(_FORMULA_PREFIXES):
+        return f"'{value}"
+    return value
+
+
+def validate_structured_records(records: list[dict[str, object]], required_fields: tuple[str, ...]) -> list[dict[str, object]]:
+    """Validate and sanitize JSON/webhook or sheet-ingested records before persistence."""
+    cleaned: list[dict[str, object]] = []
+    for idx, row in enumerate(records):
+        if not isinstance(row, dict):
+            raise ValueError(f"Record {idx} must be a JSON object.")
+        missing = [f for f in required_fields if not str(row.get(f, "")).strip()]
+        if missing:
+            raise ValueError(f"Record {idx} missing required field(s): {', '.join(missing)}")
+        cleaned.append({k: sanitize_spreadsheet_cell(v) for k, v in row.items()})
+    return cleaned
+
+
 def load_env(env_file: Path | None = None) -> None:
     """Load environment variables from .env in repo root or nearest parent."""
     target = env_file or (REPO_ROOT / ".env")
