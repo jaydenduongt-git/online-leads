@@ -116,15 +116,15 @@ def sanitize_df_for_postgres(
     return out
 
 
-def download_drive_file(file_id: str, output_path: Path, creds_path: Path, logger: logging.Logger) -> Path:
-    """Export a Google Sheet as .xlsx using a service account with retries on transient errors."""
-    if not creds_path.exists():
-        raise FileNotFoundError(f"GOOGLE_SERVICE_ACCOUNT_JSON not found: {creds_path}")
-
-    creds = service_account.Credentials.from_service_account_file(
-        str(creds_path),
-        scopes=["https://www.googleapis.com/auth/drive.readonly"],
-    )
+def download_drive_file(file_id: str, output_path: Path, creds_path: Path | None, logger: logging.Logger) -> Path:
+    """Export a Google Sheet as .xlsx using SA JSON if provided, else Application Default Credentials."""
+    scopes = ["https://www.googleapis.com/auth/drive.readonly"]
+    if creds_path is not None:
+        if not creds_path.exists():
+            raise FileNotFoundError(f"GOOGLE_SERVICE_ACCOUNT_JSON not found: {creds_path}")
+        creds = service_account.Credentials.from_service_account_file(str(creds_path), scopes=scopes)
+    else:
+        creds, _ = google.auth.default(scopes=scopes)
     export_url = (
         f"https://www.googleapis.com/drive/v3/files/{file_id}/export"
         "?mimeType=application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -223,9 +223,8 @@ def run_ingest(
     db_cfg = get_db_config()
     file_id = os.getenv("GSHEET_LEADS_ONLINE_ID", DEFAULT_SHEET_ID)
     sheet_name = os.getenv("GSHEET_LEADS_ONLINE_TAB", DEFAULT_SHEET_TAB)
-    creds_env = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
-    if not creds_env:
-        raise RuntimeError("GOOGLE_SERVICE_ACCOUNT_JSON must be set in .env or environment")
+    creds_env = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+    creds_path = Path(creds_env) if creds_env else None
 
     is_child_run = run_id_arg is not None
     run_id = run_id_arg
@@ -261,7 +260,7 @@ def run_ingest(
         )
         conn.commit()
 
-        download_drive_file(file_id, temp_xlsx, Path(creds_env), logger)
+        download_drive_file(file_id, temp_xlsx, creds_path, logger)
         raw_df = pd.read_excel(temp_xlsx, sheet_name=sheet_name, engine="calamine")
         df = clean_leads_dataframe(raw_df)
         del raw_df
